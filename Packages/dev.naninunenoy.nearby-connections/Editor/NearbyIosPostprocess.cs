@@ -72,6 +72,9 @@ namespace NearbyConnections.Editor
                 project.AddFileToBuild(target, file);
             }
             project.SetBuildProperty(target, "SWIFT_VERSION", "5.0");
+            // The bridge reads the Bluetooth authorization.
+            if (!project.ContainsFramework(target, "CoreBluetooth.framework"))
+                project.AddFrameworkToProject(target, "CoreBluetooth.framework", false);
             const string marker = "NEARBY_UNITY_PACKAGE_REVISION";
             var previousRevision = project.GetBuildPropertyForAnyConfig(target, marker);
             if (string.IsNullOrEmpty(previousRevision))

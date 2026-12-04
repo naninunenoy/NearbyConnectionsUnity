@@ -24,7 +24,14 @@ namespace NearbyConnections
 
         private static int mainThread;
         private static NearbyClient active;
+        // Session state kept in C# so every backend gets the same checks and events.
         private readonly HashSet<string> connected = new HashSet<string>();
+        private readonly HashSet<string> discovered = new HashSet<string>();
+        private readonly HashSet<string> requesting = new HashSet<string>(); // requested, not yet initiated
+        private readonly HashSet<string> initiated = new HashSet<string>(); // initiated, no result yet
+        private readonly Dictionary<long, string> unanswered = new Dictionary<long, string>();
+        private bool advertising;
+        private bool discovering;
         private readonly Dictionary<int, PendingOperation> pending = new Dictionary<int, PendingOperation>();
         private readonly INearbyBackend backend;
         private readonly Func<double> clock;
@@ -45,7 +52,7 @@ namespace NearbyConnections
         private static void InitializeEditor() => mainThread = Thread.CurrentThread.ManagedThreadId;
 #endif
 
-        private NearbyClient(INearbyBackend backend, Func<double> clock)
+        internal NearbyClient(INearbyBackend backend, Func<double> clock)
         {
             this.backend = backend;
             this.clock = clock;
@@ -117,23 +124,73 @@ namespace NearbyConnections
             return endpoints;
         }
 
-        public Task StartAdvertisingAsync(string name) =>
-            Submit(NearbyCommand.StartAdvertising, name: RequireText(name, nameof(name)));
+        // State checks below return a faulted task, as a native rejection does, so callers handle
+        // both the same way. Argument errors and a closed session throw.
 
-        public Task StopAdvertisingAsync() => Submit(NearbyCommand.StopAdvertising);
+        public Task StartAdvertisingAsync(string name)
+        {
+            RequireText(name, nameof(name));
+            EnsureOpen();
+            if (advertising) return Rejected(NearbyError.InvalidState, "Advertising is already active.");
+            advertising = true;
+            return Submit(NearbyCommand.StartAdvertising, name: name, done: ok => { if (!ok) advertising = false; });
+        }
 
-        public Task StartDiscoveryAsync() => Submit(NearbyCommand.StartDiscovery);
+        public Task StopAdvertisingAsync()
+        {
+            EnsureOpen();
+            advertising = false;
+            return Submit(NearbyCommand.StopAdvertising);
+        }
 
-        public Task StopDiscoveryAsync() => Submit(NearbyCommand.StopDiscovery);
+        public Task StartDiscoveryAsync()
+        {
+            EnsureOpen();
+            if (discovering) return Rejected(NearbyError.InvalidState, "Discovery is already active.");
+            discovering = true;
+            return Submit(NearbyCommand.StartDiscovery, done: ok => { if (!ok) discovering = false; });
+        }
 
-        public Task RequestConnectionAsync(string endpointId, string localName) =>
-            Submit(NearbyCommand.RequestConnection, RequireText(endpointId, nameof(endpointId)), RequireText(localName, nameof(localName)));
+        public Task StopDiscoveryAsync()
+        {
+            EnsureOpen();
+            discovering = false;
+            // Report every found endpoint as lost when discovery stops; not every SDK does.
+            var lost = new string[discovered.Count];
+            discovered.CopyTo(lost);
+            discovered.Clear();
+            return Submit(NearbyCommand.StopDiscovery, done: _ =>
+            {
+                foreach (string endpoint in lost)
+                    if (!closed && !discovered.Contains(endpoint)) Notify(EndpointLost, endpoint);
+            });
+        }
 
-        public Task AcceptConnectionAsync(long requestId) =>
-            Submit(NearbyCommand.AcceptConnection, requestId: requestId);
+        public Task RequestConnectionAsync(string endpointId, string localName)
+        {
+            RequireText(endpointId, nameof(endpointId));
+            RequireText(localName, nameof(localName));
+            EnsureOpen();
+            if (HasConnection(endpointId))
+                return Rejected(NearbyError.InvalidState, "Connection already pending or established.");
+            if (!discovered.Contains(endpointId))
+                return Rejected(NearbyError.EndpointNotFound, "Endpoint is not discovered.");
+            requesting.Add(endpointId);
+            return Submit(NearbyCommand.RequestConnection, endpointId, localName,
+                done: ok => { if (!ok) requesting.Remove(endpointId); });
+        }
 
-        public Task RejectConnectionAsync(long requestId) =>
-            Submit(NearbyCommand.RejectConnection, requestId: requestId);
+        public Task AcceptConnectionAsync(long requestId) => Answer(NearbyCommand.AcceptConnection, requestId);
+
+        public Task RejectConnectionAsync(long requestId) => Answer(NearbyCommand.RejectConnection, requestId);
+
+        private Task Answer(NearbyCommand command, long requestId)
+        {
+            EnsureOpen();
+            if (!unanswered.Remove(requestId))
+                return Rejected(NearbyError.InvalidState, "Connection request is no longer pending.");
+            return Submit(command, requestId: requestId);
+        }
 
         public Task SendBytesAsync(string endpointId, byte[] bytes)
         {
@@ -142,15 +199,20 @@ namespace NearbyConnections
             if (bytes == null) throw new ArgumentNullException(nameof(bytes));
             if (bytes.Length > MaxBytesPayloadSize)
                 throw new NearbyException(NearbyError.PayloadTooLarge, "Byte payload is too large.");
-            if (closed)
-                throw new NearbyException(NearbyError.InvalidState, "The Nearby session has ended.");
+            EnsureOpen();
             if (!connected.Contains(endpointId))
                 throw new NearbyException(NearbyError.InvalidState, "Endpoint is not connected.");
             return Submit(NearbyCommand.SendBytes, endpointId, bytes: (byte[])bytes.Clone());
         }
 
-        public Task DisconnectAsync(string endpointId) =>
-            Submit(NearbyCommand.Disconnect, RequireText(endpointId, nameof(endpointId)));
+        public Task DisconnectAsync(string endpointId)
+        {
+            RequireText(endpointId, nameof(endpointId));
+            EnsureOpen();
+            if (!HasConnection(endpointId))
+                return Rejected(NearbyError.EndpointNotFound, "Endpoint has no connection.");
+            return Submit(NearbyCommand.Disconnect, endpointId);
+        }
 
         public Task ShutdownAsync()
         {
@@ -160,6 +222,29 @@ namespace NearbyConnections
         }
 
         private static double RealTime() => Time.realtimeSinceStartupAsDouble;
+
+        private bool HasConnection(string endpoint) =>
+            connected.Contains(endpoint) || requesting.Contains(endpoint) || initiated.Contains(endpoint);
+
+        private void EnsureOpen()
+        {
+            CheckMainThread();
+            if (closed)
+                throw new NearbyException(NearbyError.InvalidState, "The Nearby session has ended.");
+        }
+
+        private static Task Rejected(NearbyError error, string message) =>
+            Task.FromException(new NearbyException(error, message));
+
+        private void Forget(string endpoint)
+        {
+            requesting.Remove(endpoint);
+            initiated.Remove(endpoint);
+            var stale = new List<long>();
+            foreach (var request in unanswered)
+                if (request.Value == endpoint) stale.Add(request.Key);
+            foreach (long request in stale) unanswered.Remove(request);
+        }
 
         private static void Validate(NearbyOptions options)
         {
@@ -178,15 +263,17 @@ namespace NearbyConnections
             pump.Client = this;
         }
 
-        private Task Submit(NearbyCommand command, string endpoint = "", string name = "", long requestId = 0, byte[] bytes = null)
+        private Task Submit(NearbyCommand command, string endpoint = "", string name = "", long requestId = 0,
+            byte[] bytes = null, Action<bool> done = null)
         {
-            CheckMainThread();
-            if (closed)
-                throw new NearbyException(NearbyError.InvalidState, "The Nearby session has ended.");
+            EnsureOpen();
             if (pending.Count >= MaxPendingOperations)
+            {
+                done?.Invoke(false);
                 throw new NearbyException(NearbyError.InvalidState, "Too many pending Nearby operations.");
+            }
 
-            var operation = new PendingOperation(clock() + OperationTimeoutSeconds);
+            var operation = new PendingOperation(clock() + OperationTimeoutSeconds, done);
             int id = ++nextOperation;
             pending.Add(id, operation);
             try
@@ -196,6 +283,7 @@ namespace NearbyConnections
             catch (Exception)
             {
                 pending.Remove(id);
+                done?.Invoke(false);
                 throw;
             }
             return operation.Completion.Task;
@@ -208,6 +296,10 @@ namespace NearbyConnections
             if (closed) return;
             closed = true;
             connected.Clear();
+            discovered.Clear();
+            requesting.Clear();
+            initiated.Clear();
+            unanswered.Clear();
             if (active == this) active = null;
             EndpointFound = null;
             EndpointLost = null;
@@ -273,37 +365,49 @@ namespace NearbyConnections
                     CompleteOperation(message);
                     break;
                 case NearbyMessageKind.Found:
-                    Notify(EndpointFound, new NearbyEndpoint(endpoint, message.Text));
+                    // Late results from a stopped discovery and repeats are dropped.
+                    if (discovering && discovered.Add(endpoint))
+                        Notify(EndpointFound, new NearbyEndpoint(endpoint, message.Text));
                     break;
                 case NearbyMessageKind.Lost:
-                    Notify(EndpointLost, endpoint);
+                    if (discovered.Remove(endpoint)) Notify(EndpointLost, endpoint);
                     break;
                 case NearbyMessageKind.Initiated:
+                    requesting.Remove(endpoint);
+                    initiated.Add(endpoint);
+                    unanswered[message.Request] = endpoint;
                     var request = new NearbyConnectionRequest(message.Request,
                         new NearbyEndpoint(endpoint, message.Text), message.Code, message.Incoming);
                     Notify(ConnectionInitiated, request);
                     break;
                 case NearbyMessageKind.Result:
+                    Forget(endpoint);
                     var status = (NearbyConnectionStatus)message.Result;
                     if (status == NearbyConnectionStatus.Connected)
                         connected.Add(endpoint);
                     Notify(ConnectionResult, new NearbyConnectionResult(endpoint, message.Request, status, message.NativeCode));
                     break;
                 case NearbyMessageKind.Disconnected:
-                    connected.Remove(endpoint);
-                    Notify(Disconnected, endpoint);
+                    Forget(endpoint);
+                    if (connected.Remove(endpoint)) Notify(Disconnected, endpoint);
                     break;
                 case NearbyMessageKind.Bytes:
-                    Notify(BytesReceived, endpoint, message.Bytes ?? Array.Empty<byte>());
+                    // Only approved, connected endpoints deliver data.
+                    if (connected.Contains(endpoint))
+                        Notify(BytesReceived, endpoint, message.Bytes ?? Array.Empty<byte>());
                     break;
                 case NearbyMessageKind.Overflow:
                     var overflow = new NearbyException(NearbyError.QueueOverflow, "The Nearby receive queue overflowed.");
                     if (endpoint == null) FailSession(overflow);
                     else
                     {
+                        Forget(endpoint);
                         connected.Remove(endpoint);
                         Notify(Faulted, endpoint, overflow);
                     }
+                    break;
+                case NearbyMessageKind.Failed:
+                    FailSession(new NearbyException(NearbyError.NativeFailure, message.Text ?? "The native bridge failed."));
                     break;
             }
         }
@@ -311,6 +415,7 @@ namespace NearbyConnections
         private void CompleteOperation(in NearbyMessage message)
         {
             if (!pending.Remove(message.Operation, out PendingOperation operation)) return;
+            operation.Done?.Invoke(message.Error == 0);
             if (message.Error == 0)
             {
                 operation.Completion.TrySetResult(true);
@@ -373,8 +478,14 @@ namespace NearbyConnections
                 new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public readonly double Deadline;
+            // Runs once with the native result. Not called when the session ends.
+            public readonly Action<bool> Done;
 
-            public PendingOperation(double deadline) => Deadline = deadline;
+            public PendingOperation(double deadline, Action<bool> done)
+            {
+                Deadline = deadline;
+                Done = done;
+            }
         }
     }
 }

@@ -9,7 +9,9 @@ namespace NearbyConnections
 
     internal enum NearbyMessageKind
     {
-        Completed, Found, Lost, Initiated, Result, Disconnected, Bytes, Overflow
+        Completed, Found, Lost, Initiated, Result, Disconnected, Bytes, Overflow,
+        // The bridge cannot continue; Text says why. Ends the session with NativeFailure.
+        Failed
     }
 
     internal struct NearbyMessage
@@ -25,9 +27,11 @@ namespace NearbyConnections
         public byte[] Bytes;
     }
 
-    // One platform session. NearbyClient owns the C# state; a backend only moves commands and
-    // messages. Every member is called on the Unity main thread. A backend never reports
-    // messages from an earlier session: each session gets a new backend instance.
+    // One platform session. NearbyClient owns the C# state and the checks shared by every platform
+    // (duplicate start, unknown endpoint, answered request, data from unconnected endpoints, lost
+    // endpoints when discovery stops); a backend only moves commands and messages. Every member is
+    // called on the Unity main thread. A backend never reports messages from an earlier session:
+    // each session gets a new backend instance.
     internal interface INearbyBackend
     {
         void Submit(int operation, NearbyCommand command, string endpoint, string name, long request, byte[] bytes);
