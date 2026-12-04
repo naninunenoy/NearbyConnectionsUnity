@@ -6,14 +6,14 @@ using UnityEngine;
 
 namespace NearbyConnections
 {
-    public sealed partial class NearbyClient
+    public sealed class NearbyClient
     {
         // Nearby Connections Android ConnectionsClient.MAX_BYTES_DATA_SIZE.
         public const int MaxBytesPayloadSize = 1047552;
+        private const int MaxPendingOperations = 64;
+        private const int MaxMessagesPerUpdate = 64;
+        internal const double OperationTimeoutSeconds = 30;
 
-#if (!UNITY_ANDROID && !UNITY_IOS) || UNITY_EDITOR
-#pragma warning disable CS0067 // Events are raised by the Android player.
-#endif
         public event Action<NearbyEndpoint> EndpointFound;
         public event Action<string> EndpointLost;
         public event Action<NearbyConnectionRequest> ConnectionInitiated;
@@ -21,14 +21,15 @@ namespace NearbyConnections
         public event Action<string> Disconnected;
         public event Action<string, byte[]> BytesReceived;
         public event Action<string, NearbyException> Faulted;
-#if (!UNITY_ANDROID && !UNITY_IOS) || UNITY_EDITOR
-#pragma warning restore CS0067
-#endif
 
         private static int mainThread;
         private static NearbyClient active;
         private readonly HashSet<string> connected = new HashSet<string>();
+        private readonly Dictionary<int, PendingOperation> pending = new Dictionary<int, PendingOperation>();
+        private readonly INearbyBackend backend;
+        private readonly Func<double> clock;
         private NearbyPump pump;
+        private int nextOperation;
         private bool closed;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -38,46 +39,71 @@ namespace NearbyConnections
             active?.Close();
         }
 
-        private NearbyClient() { }
+#if UNITY_EDITOR
+        // Edit mode tests use the in-memory network without entering play mode.
+        [UnityEditor.InitializeOnLoadMethod]
+        private static void InitializeEditor() => mainThread = Thread.CurrentThread.ManagedThreadId;
+#endif
+
+        private NearbyClient(INearbyBackend backend, Func<double> clock)
+        {
+            this.backend = backend;
+            this.clock = clock;
+        }
+
+        /// <summary>The largest number of native messages waiting at the start of an update since the last reset.</summary>
+        public int PeakReceiveQueueDepth { get; private set; }
+
+        public void ResetPeakReceiveQueueDepth()
+        {
+            CheckMainThread();
+            PeakReceiveQueueDepth = 0;
+        }
 
         public static NearbyClient Create(NearbyOptions options)
         {
             CheckMainThread();
-            if (options == null) throw new ArgumentNullException(nameof(options));
-            RequireText(options.ServiceId, nameof(options.ServiceId));
-            if (!Enum.IsDefined(typeof(NearbyStrategy), options.Strategy))
-                throw new ArgumentOutOfRangeException(nameof(options.Strategy));
-
+            Validate(options);
 #if (UNITY_ANDROID || UNITY_IOS) && !UNITY_EDITOR
             if (active != null)
                 throw new NearbyException(NearbyError.InvalidState, "A Nearby client is already active.");
 
-            var client = new NearbyClient();
 #if UNITY_ANDROID
-            using (var activity = CurrentActivity())
-                client.bridge = new AndroidJavaObject(BridgeClass, activity, options.ServiceId, (int)options.Strategy);
+            var client = new NearbyClient(new NearbyAndroidBackend(options), RealTime);
 #else
-            client.CreateIos(options);
+            var client = new NearbyClient(new NearbyIosBackend(options), RealTime);
 #endif
-
-            var host = new GameObject("Nearby Connections");
-            UnityEngine.Object.DontDestroyOnLoad(host);
-            client.pump = host.AddComponent<NearbyPump>();
-            client.pump.Client = client;
             active = client;
+            client.StartPump();
             return client;
 #else
             throw Unsupported();
 #endif
         }
 
+        /// <summary>
+        /// Creates a client on an in-memory network instead of the device radio. Clients on the same network
+        /// discover and connect to each other in one process, for the Editor and automated tests. Any number of
+        /// in-memory clients can be active. In play mode they update every frame; in edit mode call
+        /// <see cref="NearbyInMemoryNetwork.Update"/>.
+        /// </summary>
+        public static NearbyClient Create(NearbyOptions options, NearbyInMemoryNetwork network)
+        {
+            CheckMainThread();
+            Validate(options);
+            if (network == null) throw new ArgumentNullException(nameof(network));
+            var node = network.AddNode(options);
+            var client = new NearbyClient(node, network.Now);
+            node.Owner = client;
+            client.StartPump();
+            return client;
+        }
+
         public static string[] GetMissingAndroidPermissions()
         {
             CheckMainThread();
 #if UNITY_ANDROID && !UNITY_EDITOR
-            using (var activity = CurrentActivity())
-            using (var bridgeType = new AndroidJavaClass(BridgeClass))
-                return bridgeType.CallStatic<string[]>("missingPermissions", activity);
+            return NearbyAndroidBackend.MissingPermissions();
 #else
             throw Unsupported();
 #endif
@@ -92,22 +118,22 @@ namespace NearbyConnections
         }
 
         public Task StartAdvertisingAsync(string name) =>
-            Submit(Command.StartAdvertising, name: RequireText(name, nameof(name)));
+            Submit(NearbyCommand.StartAdvertising, name: RequireText(name, nameof(name)));
 
-        public Task StopAdvertisingAsync() => Submit(Command.StopAdvertising);
+        public Task StopAdvertisingAsync() => Submit(NearbyCommand.StopAdvertising);
 
-        public Task StartDiscoveryAsync() => Submit(Command.StartDiscovery);
+        public Task StartDiscoveryAsync() => Submit(NearbyCommand.StartDiscovery);
 
-        public Task StopDiscoveryAsync() => Submit(Command.StopDiscovery);
+        public Task StopDiscoveryAsync() => Submit(NearbyCommand.StopDiscovery);
 
         public Task RequestConnectionAsync(string endpointId, string localName) =>
-            Submit(Command.RequestConnection, RequireText(endpointId, nameof(endpointId)), RequireText(localName, nameof(localName)));
+            Submit(NearbyCommand.RequestConnection, RequireText(endpointId, nameof(endpointId)), RequireText(localName, nameof(localName)));
 
         public Task AcceptConnectionAsync(long requestId) =>
-            Submit(Command.AcceptConnection, requestId: requestId);
+            Submit(NearbyCommand.AcceptConnection, requestId: requestId);
 
         public Task RejectConnectionAsync(long requestId) =>
-            Submit(Command.RejectConnection, requestId: requestId);
+            Submit(NearbyCommand.RejectConnection, requestId: requestId);
 
         public Task SendBytesAsync(string endpointId, byte[] bytes)
         {
@@ -116,22 +142,15 @@ namespace NearbyConnections
             if (bytes == null) throw new ArgumentNullException(nameof(bytes));
             if (bytes.Length > MaxBytesPayloadSize)
                 throw new NearbyException(NearbyError.PayloadTooLarge, "Byte payload is too large.");
+            if (closed)
+                throw new NearbyException(NearbyError.InvalidState, "The Nearby session has ended.");
             if (!connected.Contains(endpointId))
                 throw new NearbyException(NearbyError.InvalidState, "Endpoint is not connected.");
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-            var copy = new sbyte[bytes.Length];
-            Buffer.BlockCopy(bytes, 0, copy, 0, bytes.Length);
-            return Submit(Command.SendBytes, endpointId, bytes: copy);
-#elif UNITY_IOS && !UNITY_EDITOR
-            return SubmitIos(Command.SendBytes, endpointId, bytes: (byte[])bytes.Clone());
-#else
-            throw Unsupported();
-#endif
+            return Submit(NearbyCommand.SendBytes, endpointId, bytes: (byte[])bytes.Clone());
         }
 
         public Task DisconnectAsync(string endpointId) =>
-            Submit(Command.Disconnect, RequireText(endpointId, nameof(endpointId)));
+            Submit(NearbyCommand.Disconnect, RequireText(endpointId, nameof(endpointId)));
 
         public Task ShutdownAsync()
         {
@@ -140,30 +159,39 @@ namespace NearbyConnections
             return Task.CompletedTask;
         }
 
-        private enum Command
+        private static double RealTime() => Time.realtimeSinceStartupAsDouble;
+
+        private static void Validate(NearbyOptions options)
         {
-            StartAdvertising, StopAdvertising, StartDiscovery, StopDiscovery,
-            RequestConnection, AcceptConnection, RejectConnection, SendBytes, Disconnect
+            if (options == null) throw new ArgumentNullException(nameof(options));
+            RequireText(options.ServiceId, nameof(options.ServiceId));
+            if (!Enum.IsDefined(typeof(NearbyStrategy), options.Strategy))
+                throw new ArgumentOutOfRangeException(nameof(options.Strategy));
         }
 
-        private Task Submit(Command command, string endpoint = "", string name = "", long requestId = 0, sbyte[] bytes = null)
+        private void StartPump()
+        {
+            if (!Application.isPlaying) return;
+            var host = new GameObject("Nearby Connections");
+            UnityEngine.Object.DontDestroyOnLoad(host);
+            pump = host.AddComponent<NearbyPump>();
+            pump.Client = this;
+        }
+
+        private Task Submit(NearbyCommand command, string endpoint = "", string name = "", long requestId = 0, byte[] bytes = null)
         {
             CheckMainThread();
             if (closed)
                 throw new NearbyException(NearbyError.InvalidState, "The Nearby session has ended.");
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-            const int maxPendingOperations = 64;
-            if (pending.Count >= maxPendingOperations)
+            if (pending.Count >= MaxPendingOperations)
                 throw new NearbyException(NearbyError.InvalidState, "Too many pending Nearby operations.");
 
-            var operation = new PendingOperation();
+            var operation = new PendingOperation(clock() + OperationTimeoutSeconds);
             int id = ++nextOperation;
             pending.Add(id, operation);
             try
             {
-                // An empty array keeps the JNI signature stable for commands without a payload.
-                bridge.Call("submit", id, (int)command, endpoint, name, requestId, bytes ?? Array.Empty<sbyte>());
+                backend.Submit(id, command, endpoint, name, requestId, bytes);
             }
             catch (Exception)
             {
@@ -171,12 +199,9 @@ namespace NearbyConnections
                 throw;
             }
             return operation.Completion.Task;
-#elif UNITY_IOS && !UNITY_EDITOR
-            return SubmitIos(command, endpoint, name, requestId);
-#else
-            throw Unsupported();
-#endif
         }
+
+        internal bool IsClosed => closed;
 
         internal void Close()
         {
@@ -184,7 +209,6 @@ namespace NearbyConnections
             closed = true;
             connected.Clear();
             if (active == this) active = null;
-#if UNITY_ANDROID && !UNITY_EDITOR
             EndpointFound = null;
             EndpointLost = null;
             ConnectionInitiated = null;
@@ -197,20 +221,12 @@ namespace NearbyConnections
             pending.Clear();
             try
             {
-                bridge.Call("close");
+                backend.Close();
             }
-            catch (AndroidJavaException exception)
+            catch (Exception exception)
             {
                 Debug.LogException(exception);
             }
-            finally
-            {
-                bridge.Dispose();
-            }
-#endif
-#if UNITY_IOS && !UNITY_EDITOR
-            CloseIos();
-#endif
             if (pump != null)
             {
                 pump.Client = null;
@@ -221,111 +237,66 @@ namespace NearbyConnections
 
         internal void Update()
         {
-#if UNITY_IOS && !UNITY_EDITOR
-            UpdateIos();
-#endif
-#if UNITY_ANDROID && !UNITY_EDITOR
+            if (closed) return;
             try
             {
-                for (int count = 0; count < 64 && !closed; count++)
+                int depth = backend.QueuedMessages;
+                if (depth > PeakReceiveQueueDepth) PeakReceiveQueueDepth = depth;
+                for (int count = 0; count < MaxMessagesPerUpdate && !closed; count++)
                 {
-                    using var message = bridge.Call<AndroidJavaObject>("poll");
-                    if (message == null) break;
+                    if (!backend.TryPoll(out NearbyMessage message)) break;
                     Dispatch(message);
                 }
-
-                if (closed) return;
-                foreach (var operation in pending.Values)
-                {
-                    if (Time.realtimeSinceStartupAsDouble < operation.Deadline) continue;
-                    FailSession(new NearbyException(NearbyError.Timeout, "A Nearby operation timed out."));
-                    break;
-                }
             }
-            catch (AndroidJavaException exception)
+            catch (Exception exception)
             {
-                FailSession(new NearbyException(NearbyError.NativeFailure, exception.Message));
-            }
-#endif
-        }
-
-        private static void CheckMainThread()
-        {
-            if (Thread.CurrentThread.ManagedThreadId != mainThread)
-                throw new InvalidOperationException("Use Nearby Connections on the Unity main thread during play.");
-        }
-
-        private static string RequireText(string value, string parameter)
-        {
-            if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("A non-empty value is required.", parameter);
-            return value;
-        }
-
-        private static NearbyException Unsupported() =>
-            new NearbyException(NearbyError.UnsupportedPlatform, "Nearby Connections requires an Android or iOS Player.");
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-        private const string BridgeClass = "com.example.nearbyconnections.NearbyBridge";
-        private readonly Dictionary<int, PendingOperation> pending = new Dictionary<int, PendingOperation>();
-        private AndroidJavaObject bridge;
-        private int nextOperation;
-
-        private sealed class PendingOperation
-        {
-            public readonly TaskCompletionSource<bool> Completion =
-                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            public readonly double Deadline = Time.realtimeSinceStartupAsDouble + 30;
-        }
-
-        private static AndroidJavaObject CurrentActivity()
-        {
-            using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-            return player.GetStatic<AndroidJavaObject>("currentActivity");
-        }
-
-        private void Dispatch(AndroidJavaObject message)
-        {
-            int kind = message.Get<int>("kind");
-            if (kind == 0)
-            {
-                CompleteOperation(message);
+                if (!closed) FailSession(new NearbyException(NearbyError.NativeFailure, exception.Message));
                 return;
             }
 
-            string endpoint = message.Get<string>("endpoint");
-            switch (kind)
+            if (closed) return;
+            double now = clock();
+            foreach (var operation in pending.Values)
             {
-                case 1:
-                    Notify(EndpointFound, new NearbyEndpoint(endpoint, message.Get<string>("text")));
+                if (now < operation.Deadline) continue;
+                FailSession(new NearbyException(NearbyError.Timeout, "A Nearby operation timed out."));
+                break;
+            }
+        }
+
+        private void Dispatch(in NearbyMessage message)
+        {
+            string endpoint = message.Endpoint;
+            switch (message.Kind)
+            {
+                case NearbyMessageKind.Completed:
+                    CompleteOperation(message);
                     break;
-                case 2:
+                case NearbyMessageKind.Found:
+                    Notify(EndpointFound, new NearbyEndpoint(endpoint, message.Text));
+                    break;
+                case NearbyMessageKind.Lost:
                     Notify(EndpointLost, endpoint);
                     break;
-                case 3:
-                    var request = new NearbyConnectionRequest(message.Get<long>("request"),
-                        new NearbyEndpoint(endpoint, message.Get<string>("text")),
-                        message.Get<string>("code"), message.Get<bool>("incoming"));
+                case NearbyMessageKind.Initiated:
+                    var request = new NearbyConnectionRequest(message.Request,
+                        new NearbyEndpoint(endpoint, message.Text), message.Code, message.Incoming);
                     Notify(ConnectionInitiated, request);
                     break;
-                case 4:
-                    var status = (NearbyConnectionStatus)message.Get<int>("result");
+                case NearbyMessageKind.Result:
+                    var status = (NearbyConnectionStatus)message.Result;
                     if (status == NearbyConnectionStatus.Connected)
                         connected.Add(endpoint);
-                    Notify(ConnectionResult, new NearbyConnectionResult(endpoint, message.Get<long>("request"),
-                        status, message.Get<int>("nativeCode")));
+                    Notify(ConnectionResult, new NearbyConnectionResult(endpoint, message.Request, status, message.NativeCode));
                     break;
-                case 5:
+                case NearbyMessageKind.Disconnected:
                     connected.Remove(endpoint);
                     Notify(Disconnected, endpoint);
                     break;
-                case 6:
-                    var signed = message.Get<sbyte[]>("bytes");
-                    var bytes = new byte[signed.Length];
-                    Buffer.BlockCopy(signed, 0, bytes, 0, bytes.Length);
-                    Notify(BytesReceived, endpoint, bytes);
+                case NearbyMessageKind.Bytes:
+                    Notify(BytesReceived, endpoint, message.Bytes ?? Array.Empty<byte>());
                     break;
-                case 7:
+                case NearbyMessageKind.Overflow:
                     var overflow = new NearbyException(NearbyError.QueueOverflow, "The Nearby receive queue overflowed.");
                     if (endpoint == null) FailSession(overflow);
                     else
@@ -337,20 +308,17 @@ namespace NearbyConnections
             }
         }
 
-        private void CompleteOperation(AndroidJavaObject message)
+        private void CompleteOperation(in NearbyMessage message)
         {
-            int id = message.Get<int>("operation");
-            if (!pending.Remove(id, out PendingOperation operation)) return;
-            int error = message.Get<int>("error");
-            if (error == 0)
+            if (!pending.Remove(message.Operation, out PendingOperation operation)) return;
+            if (message.Error == 0)
             {
                 operation.Completion.TrySetResult(true);
                 return;
             }
 
-            int status = message.Get<int>("nativeCode");
-            operation.Completion.TrySetException(new NearbyException((NearbyError)error,
-                message.Get<string>("text"), status == 0 ? (int?)null : status));
+            operation.Completion.TrySetException(new NearbyException((NearbyError)message.Error,
+                message.Text, message.NativeCode == 0 ? (int?)null : message.NativeCode));
         }
 
         private void FailSession(NearbyException exception)
@@ -382,6 +350,31 @@ namespace NearbyConnections
                 catch (Exception exception) { Debug.LogException(exception); }
             }
         }
-#endif
+
+        private static void CheckMainThread()
+        {
+            if (Thread.CurrentThread.ManagedThreadId != mainThread)
+                throw new InvalidOperationException("Use Nearby Connections on the Unity main thread.");
+        }
+
+        private static string RequireText(string value, string parameter)
+        {
+            if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("A non-empty value is required.", parameter);
+            return value;
+        }
+
+        private static NearbyException Unsupported() =>
+            new NearbyException(NearbyError.UnsupportedPlatform,
+                "Nearby Connections requires an Android or iOS Player. Use NearbyInMemoryNetwork in the Editor.");
+
+        private sealed class PendingOperation
+        {
+            public readonly TaskCompletionSource<bool> Completion =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public readonly double Deadline;
+
+            public PendingOperation(double deadline) => Deadline = deadline;
+        }
     }
 }

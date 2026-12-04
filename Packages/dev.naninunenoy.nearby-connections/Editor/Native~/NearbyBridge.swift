@@ -128,6 +128,7 @@ private var bridge: NearbyBridge?
     guard let json = try? JSONSerialization.data(withJSONObject: fields), let string = String(data: json, encoding: .utf8) else { return nil }
     return strdup(string)
 }
+@_cdecl("NC_QueueLength") public func ncQueueLength() -> Int32 { Int32(bridge?.messages.count ?? 0) }
 @_cdecl("NC_CopyPayload") public func ncCopyPayload(_ destination: UnsafeMutablePointer<UInt8>?, _ length: Int32) -> Int32 {
     guard let data = bridge?.payload, data.count == Int(length) else { return -1 }
     if !data.isEmpty { guard let destination = destination else { return -1 }; data.copyBytes(to: destination, count: data.count) }

@@ -120,6 +120,10 @@ public final class NearbyBridge {
         return event;
     }
 
+    public synchronized int queued() {
+        return events.size();
+    }
+
     private boolean enqueue(Event event) {
         synchronized (this) {
             if (closed) return false;
