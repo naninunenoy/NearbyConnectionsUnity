@@ -52,7 +52,8 @@ namespace NearbyConnections
                 NativeCode = native.nativeCode,
                 Result = native.result,
                 Request = native.request,
-                Endpoint = native.endpoint,
+                // JsonUtility turns a missing string into "", but a session-wide message must have a null endpoint.
+                Endpoint = string.IsNullOrEmpty(native.endpoint) ? null : native.endpoint,
                 Text = native.text,
                 Code = native.code,
                 Incoming = native.incoming

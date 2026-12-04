@@ -17,7 +17,10 @@ namespace NearbyConnections
         public NearbyMessageKind Kind;
         public int Operation, Error, NativeCode, Result;
         public long Request;
-        public string Endpoint, Text, Code;
+        // Null, never empty, when a message is not about one endpoint. An Overflow with a null
+        // endpoint ends the whole session; with an endpoint it ends only that connection.
+        public string Endpoint;
+        public string Text, Code;
         public bool Incoming;
         public byte[] Bytes;
     }
