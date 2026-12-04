@@ -12,6 +12,7 @@ internal sealed class DemoConnection
     private readonly Dictionary<string, NearbyEndpoint> discovered = new();
     private readonly Dictionary<long, NearbyConnectionRequest> requests = new();
     private readonly Dictionary<string, string> connected = new();
+    private readonly Func<NearbyOptions, bool, NearbyClient> create;
     private NearbyClient client;
     private bool busy;
 
@@ -31,6 +32,13 @@ internal sealed class DemoConnection
     public IEnumerable<NearbyConnectionRequest> Requests => requests.Values;
     public IReadOnlyDictionary<string, string> Peers => connected;
     public int SessionVersion { get; private set; }
+    public int ReceiveQueuePeak => client?.PeakReceiveQueueDepth ?? 0;
+
+    /// <param name="create">Creates the client for a session; the flag is true for the host. Defaults to the device radio.</param>
+    public DemoConnection(Func<NearbyOptions, bool, NearbyClient> create = null) =>
+        this.create = create ?? ((options, _) => NearbyClient.Create(options));
+
+    public void ResetReceiveQueuePeak() => client?.ResetPeakReceiveQueueDepth();
 
     public async Task Start(bool host, string name, string serviceId, NearbyStrategy strategy)
     {
@@ -50,7 +58,7 @@ internal sealed class DemoConnection
         NearbyClient current = null;
         try
         {
-            current = NearbyClient.Create(new NearbyOptions { ServiceId = serviceId, Strategy = strategy });
+            current = create(new NearbyOptions { ServiceId = serviceId, Strategy = strategy }, host);
             client = current;
             Attach(current);
             Opened?.Invoke();

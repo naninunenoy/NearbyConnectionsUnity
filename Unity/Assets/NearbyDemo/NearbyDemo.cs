@@ -6,7 +6,11 @@ using UnityEngine;
 
 internal sealed class NearbyDemo : MonoBehaviour
 {
+#if UNITY_EDITOR
+    private readonly DemoConnection connection = new(new DemoEditorPeer().Create);
+#else
     private readonly DemoConnection connection = new();
+#endif
     private DemoEcho echo;
     private DemoGroup group;
     private DemoView view;
@@ -68,7 +72,11 @@ internal sealed class NearbyDemo : MonoBehaviour
             Run(() => IsEcho ? echo.Receive(peer, bytes) : group.Receive(peer, bytes));
         group.Changed += RenderGroup;
         group.Started += () => SelectTab(DemoTab.SharedScene);
+#if UNITY_EDITOR
+        view.SetStatus($"Editor: choose Host or Join. \"{DemoEditorPeer.BotName}\" takes the other role on an in-memory network.");
+#else
         view.SetStatus("Choose Host on one device and Join on another.");
+#endif
         Render();
     }
 
@@ -106,7 +114,8 @@ internal sealed class NearbyDemo : MonoBehaviour
         {
             var id = peer.Key;
             view.Peer(peer.Value, () => Run(() => connection.Disconnect(id)),
-                IsEcho ? () => Run(() => echo.Send(id)) : null);
+                IsEcho ? () => Run(() => echo.Send(id)) : null,
+                IsEcho ? rate => echo.Measure(id, rate) : null);
         }
         RenderGroup();
     }
@@ -143,7 +152,11 @@ internal sealed class NearbyDemo : MonoBehaviour
         }
     }
 
-    private void Update() => view?.UpdateSafeArea();
+    private void Update()
+    {
+        view?.UpdateSafeArea();
+        echo?.Update();
+    }
 
     private void OnApplicationPause(bool paused)
     {

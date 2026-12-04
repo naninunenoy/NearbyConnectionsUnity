@@ -124,12 +124,16 @@ internal sealed class DemoView
         DemoUi.Button(row, "Reject", reject);
     }
 
-    public void Peer(string name, Action disconnect, Action echo)
+    public void Peer(string name, Action disconnect, Action echo, Action<int> measure)
     {
         DemoUi.Label(peers, name, 26, true);
         var row = DemoUi.Row(peers, "Connected Device");
         if (echo != null) DemoUi.Button(row, "Send echo", echo, true);
         DemoUi.Button(row, "Disconnect", disconnect);
+        if (measure == null) return;
+        var rates = DemoUi.Row(peers, "RTT Measurement");
+        foreach (int rate in DemoEcho.MeasureRates)
+            DemoUi.Button(rates, $"RTT {rate}/s", () => measure(rate));
     }
 
     public void UpdateSafeArea()
