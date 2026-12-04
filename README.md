@@ -59,6 +59,12 @@ Package Manager の **Add package from disk** で `Packages/dev.naninunenoy.near
 Unity -batchmode -projectPath Unity -runTests -testPlatform EditMode -testResults results.xml
 ```
 
+### ネイティブとの受け渡しの定義
+
+C# とネイティブの間でやりとりするコマンド番号、メッセージ種別、エラー番号、メッセージの項目は、`Runtime/NearbyBackend.cs` と `Runtime/NearbyTypes.cs` の定義が正です。Java の `NearbyProtocol.java` と Swift の `NearbyProtocol.swift` は、この定義から生成しています。どちらも手で編集しないでください。
+
+定義を変えたら、**Tools > Nearby Connections > Generate Bridge Protocol** で生成し直し、生成したファイルもコミットしてください。生成し直していないと `NearbyProtocolTests` が失敗します。このメニューは、パッケージを Embedded か Local で読み込んでいるときだけ使えます。
+
 [Android の権限とセットアップ](https://developers.google.com/nearby/connections/android/get-started) · [Nearby Connections の API 仕様](https://developers.google.com/android/reference/com/google/android/gms/nearby/connection/ConnectionsClient)
 
 ## iOS で試す

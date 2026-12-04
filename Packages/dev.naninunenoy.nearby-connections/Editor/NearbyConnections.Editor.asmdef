@@ -1,5 +1,6 @@
 {
   "name": "NearbyConnections.Editor",
   "rootNamespace": "NearbyConnections.Editor",
+  "references": ["NearbyConnections"],
   "includePlatforms": ["Editor"]
 }

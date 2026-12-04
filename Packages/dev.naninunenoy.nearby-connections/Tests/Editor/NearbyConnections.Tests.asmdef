@@ -3,6 +3,7 @@
   "rootNamespace": "NearbyConnections.Tests",
   "references": [
     "NearbyConnections",
+    "NearbyConnections.Editor",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"
   ],

@@ -56,20 +56,24 @@ namespace NearbyConnections.Editor
             const string revision = "15241799d2e26722128f6f9815951eb1d40b6110";
             var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(NearbyIosSettings).Assembly);
             if (package == null) throw new BuildFailedException("Could not locate the Nearby Connections package.");
-            var source = Path.Combine(package.resolvedPath, "Editor/Native~/NearbyBridge.swift");
-            var relative = "Libraries/NearbyConnections/NearbyBridge.swift";
-            var destination = Path.Combine(path, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination));
-            File.Copy(source, destination, true);
             string projectPath = PBXProject.GetPBXProjectPath(path);
             var project = new PBXProject();
             project.ReadFromFile(projectPath);
             string target = project.GetUnityFrameworkTargetGuid();
-            string file = project.FindFileGuidByProjectPath(relative);
-            if (string.IsNullOrEmpty(file))
+            // NearbyProtocol.swift is generated from the C# protocol definitions.
+            foreach (string name in new[] { "NearbyProtocol.swift", "NearbyBridge.swift" })
             {
-                file = project.AddFile(relative, relative, PBXSourceTree.Source);
-                project.AddFileToBuild(target, file);
+                var source = Path.Combine(package.resolvedPath, "Editor/Native~", name);
+                var relative = "Libraries/NearbyConnections/" + name;
+                var destination = Path.Combine(path, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                File.Copy(source, destination, true);
+                string file = project.FindFileGuidByProjectPath(relative);
+                if (string.IsNullOrEmpty(file))
+                {
+                    file = project.AddFile(relative, relative, PBXSourceTree.Source);
+                    project.AddFileToBuild(target, file);
+                }
             }
             project.SetBuildProperty(target, "SWIFT_VERSION", "5.0");
             // The bridge reads the Bluetooth authorization.

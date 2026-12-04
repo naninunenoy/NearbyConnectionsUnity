@@ -1,2 +1,2 @@
 -keep class com.example.nearbyconnections.NearbyBridge { public *; }
--keep class com.example.nearbyconnections.NearbyBridge$Event { public *; }
+-keep class com.example.nearbyconnections.NearbyProtocol$NearbyMessage { public *; }
