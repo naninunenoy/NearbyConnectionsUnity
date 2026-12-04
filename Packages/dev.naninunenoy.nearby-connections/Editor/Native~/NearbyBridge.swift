@@ -2,6 +2,9 @@ import Foundation
 import NearbyConnections
 
 // All mutable state is confined to the main queue, including SDK completion handlers.
+// Request IDs stay unique across sessions so a stale ID from a closed session never answers a new request.
+private var nextRequest: Int64 = 0
+
 private final class NearbyBridge: AdvertiserDelegate, DiscovererDelegate, ConnectionManagerDelegate {
     let manager: ConnectionManager
     let advertiser: Advertiser
@@ -13,7 +16,6 @@ private final class NearbyBridge: AdvertiserDelegate, DiscovererDelegate, Connec
     var names: [String: String] = [:]
     var incoming: Set<String> = []
     var connected: Set<String> = []
-    var nextRequest: Int64 = 0
     var requestByEndpoint: [String: Int64] = [:]
     var verifications: [Int64: (Bool) -> Void] = [:]
 
