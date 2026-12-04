@@ -22,9 +22,9 @@ Unity 6.3 から Google Nearby Connections を使う UPM パッケージです�
 
 初めて写真を送る端末では、接続前に Lobby の **Enable photos** を押して写真へのアクセスを許可します。接続後に **Photo** から端末内にある最近の写真を選び、プレビューを確認して **Send photo** を押します。チャット上のサムネイルはタップで拡大できます。送信写真は長辺 768 px 以下、240 KiB 以下の JPEG に変換します。参加後のチャットを端末内に最大 24 件表示します。
 
-Echo デモは MessagePack for C# `4.0.0-rc.1` で要求と返信をエンコードします。必要な DLL とソースジェネレーターはデモ用 Unity プロジェクトに同梱しています。旧形式の Echo とは互換性がないので、確認には両端末で同じ版のデモを使ってください。
+Echo デモは MessagePack for C# `4.0.0` で要求と返信をエンコードします。必要な DLL とソースジェネレーターはデモ用 Unity プロジェクトに同梱しています。旧形式の Echo とは互換性がないので、確認には両端末で同じ版のデモを使ってください。
 
-`Unity/Assets/Plugins/MessagePack/` の DLL は NuGet 版です。MessagePack と SerializerFoundation `1.4.1` は `netstandard2.1` を使用しています。Microsoft の依存 DLL は `8.0.0`（System.Text.Json は `8.0.5`、System.Runtime.CompilerServices.Unsafe は `6.1.2`）です。
+`Unity/Assets/Plugins/MessagePack/` の DLL は NuGet 版です。MessagePack と SerializerFoundation `1.4.2` は `netstandard2.1` を使用しています。Microsoft の依存 DLL は `8.0.0`（System.Text.Json は `8.0.5`、System.Runtime.CompilerServices.Unsafe は `6.1.2`）です。
 
 ### デモの構成
 
